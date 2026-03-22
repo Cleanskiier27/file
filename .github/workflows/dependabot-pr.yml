@@ -1,0 +1,223 @@
+name: "Dependabot PR Handler"
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+  administration: write
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    branches: [main]
+
+jobs:
+  dependabot_pr:
+    if: ${{ github.actor == 'dependabot[bot]' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enforce required status check via branch protection (optional)
+        if: ${{ secrets.REQUIRED_CHECKS != '' }}
+        run: |
+          REPO=${{ github.repository }}
+          BRANCH=${{ github.event.pull_request.base.ref }}
+          CHECKS=${{ secrets.REQUIRED_CHECKS }}
+
+          # Build JSON array
+          CONTEXTS=$(printf '%s' "$CHECKS" | awk 'BEGIN{FS=","; printf("[")}{for(i=1;i<=NF;i++){gsub(/^[ \t]+|[ \t]+$/,"",$i); printf("\"%s\"", $i); if(i<NF) printf(",");}} END{printf("]")})')
+
+          payload=$(cat <<'EOF'
+{
+  "required_status_checks": {
+    "strict": true,
+    "contexts": $CONTEXTS
+  },
+  "enforce_admins": true,
+  "required_pull_request_reviews": {
+    "dismiss_stale_reviews": true,
+    "required_approving_review_count": 1
+  },
+  "restrictions": null
+}
+EOF
+)
+
+          echo "Applying branch protection to $BRANCH: $CHECKS"
+          gh api -X PUT /repos/$REPO/branches/$BRANCH/protection \
+            -H "Accept: application/vnd.github+json" \
+            -f "$payload" || true
+
+      - name: Auto-label Dependabot PR based on file patterns
+        id: file_label
+        run: |
+          PR=${{ github.event.pull_request.number }}
+          REPO=${{ github.repository }}
+          REQUIRED_LABEL=${{ secrets.AUTO_MERGE_LABEL || 'auto-merge' }}
+
+          # Detect key dependency files changed
+          FILES=$(gh pr view $PR --json files --jq '.files[].path')
+          echo "Changed files: $FILES"
+
+          if echo "$FILES" | grep -Eq "(package\.json|pom\.xml)"; then
+            echo "Adding label $REQUIRED_LABEL to PR $PR"
+            gh api -X POST /repos/$REPO/issues/$PR/labels -f labels="[\"$REQUIRED_LABEL\"]" || true
+            echo "has_label=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_label=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Check for required auto-merge label
+        id: label_check
+        run: |
+          PR=${{ github.event.pull_request.number }}
+          REPO=${{ github.repository }}
+          REQUIRED_LABEL=${{ secrets.AUTO_MERGE_LABEL || 'auto-merge' }}
+
+          labels=$(gh api -H "Accept: application/vnd.github+json" \
+            /repos/$REPO/issues/$PR/labels --jq '.[].name' | tr '\n' ' ')
+
+          echo "labels=$labels" >> $GITHUB_OUTPUT
+          if echo "$labels" | grep -qw "$REQUIRED_LABEL"; then
+            echo "has_label=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_label=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Assign reviewers to Dependabot PR (optional)
+        run: |
+          PR=${{ github.event.pull_request.number }}
+          REPO=${{ github.repository }}
+          # Default to Copilot as reviewer; add more via secrets
+          USERS="github-copilot"
+          TEAMS=${{ secrets.DEPENDABOT_TEAM_REVIEWERS }}
+
+          if [ -n "${{ secrets.DEPENDABOT_REVIEWERS }}" ]; then
+            USERS="$USERS,$${{ secrets.DEPENDABOT_REVIEWERS }}"
+          fi
+
+          if [ -n "$USERS" ] || [ -n "$TEAMS" ]; then
+            echo "Assigning reviewers: $USERS, teams: $TEAMS"
+            gh api -X POST /repos/$REPO/pulls/$PR/requested_reviewers \
+              -f reviewers="[$(echo $USERS | sed 's/,/","/g')]" \
+              -f team_reviewers="[$(echo $TEAMS | sed 's/,/","/g')]" || true
+          fi
+
+      - name: Auto-approve Dependabot PR (only if label present)
+        if: ${{ steps.label_check.outputs.has_label == 'true' }}
+        uses: peter-evans/approve-pull-request@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          pull-request-number: ${{ github.event.pull_request.number }}
+          review-type: APPROVE
+          body: "Auto-approved Dependabot dependency update (label detected)."
+
+      - name: Update Dependabot dashboard section in PR description
+        run: |
+          REPO=${{ github.repository }}
+          PR=${{ github.event.pull_request.number }}
+          REQUIRED_LABEL=${{ secrets.AUTO_MERGE_LABEL || 'auto-merge' }}
+          LABEL_PRESENT=${{ steps.label_check.outputs.has_label }}
+          AUTO_APPROVAL=${{ steps.label_check.outputs.has_label == 'true' && 'enabled' || 'skipped' }}
+
+          DASHBOARD="## Dependabot Dashboard\n- **Required auto-merge label:** **$REQUIRED_LABEL**\n- **Label present:** $LABEL_PRESENT\n- **Auto-approval:** $AUTO_APPROVAL\n- **Auto-merge policy:** Requires label + required status checks to pass\n- **Next steps:** Ensure label exists and all required checks are green.\n\n<!-- dependabot-dashboard -->"
+
+          BODY=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/pulls/$PR --jq '.body')
+
+          if echo "$BODY" | grep -q "<!-- dependabot-dashboard -->"; then
+            NEW_BODY=$(echo "$BODY" | perl -0777 -pe "s/## Dependabot Dashboard.*?<!-- dependabot-dashboard -->/$DASHBOARD/s")
+          else
+            NEW_BODY="$BODY\n\n$DASHBOARD"
+          fi
+
+          gh api -X PATCH /repos/$REPO/pulls/$PR -f body="$NEW_BODY" || true
+
+      - name: Notify on Dependabot PR
+        continue-on-error: true
+        env:
+          SLACK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          NOTIFY_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          TEAMS_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          DISCORD_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          LABEL_RESULT: ${{ steps.label_check.outputs.has_label }}
+        run: |
+          body="*Dependabot PR opened*\n*Repo:* $REPO\n*PR:* <$PR_URL|#$PR_NUMBER> — $PR_TITLE\n*Author:* $PR_AUTHOR\n*Label present:* $LABEL_RESULT"
+
+          send() {
+            url=$1
+            payload=$2
+            if [ -n "$url" ]; then
+              curl -s -X POST -H "Content-Type: application/json" -d "$payload" "$url" || true
+            fi
+          }
+
+          if [ -n "$SLACK_URL" ]; then
+            payload=$(cat <<'EOF'
+{"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"$body"}}]}
+EOF
+)
+            send "$SLACK_URL" "$payload"
+          fi
+
+          if [ -n "$TEAMS_URL" ]; then
+            payload=$(cat <<'EOF'
+{"text":"$body"}
+EOF
+)
+            send "$TEAMS_URL" "$payload"
+          fi
+
+          if [ -n "$DISCORD_URL" ]; then
+            payload=$(cat <<'EOF'
+{"content":"$body"}
+EOF
+)
+            send "$DISCORD_URL" "$payload"
+          fi
+
+          if [ -n "$WEBHOOK_URL" ]; then
+            payload=$(cat <<'EOF'
+{"text":"$body"}
+EOF
+)
+            send "$WEBHOOK_URL" "$payload"
+          fi
+
+      - name: Send email notification for Dependabot PR
+        if: ${{ secrets.SMTP_SERVER != '' && secrets.SMTP_USERNAME != '' && secrets.SMTP_PASSWORD != '' && secrets.NOTIFY_EMAIL_TO != '' && secrets.NOTIFY_EMAIL_FROM != '' }}
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_SERVER }}
+          server_port: ${{ secrets.SMTP_PORT || '587' }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: "[Dependabot] PR #${{ github.event.pull_request.number }} opened"
+          body: |
+            Dependabot created a pull request in ${{ github.repository }}.
+
+            PR: ${{ github.event.pull_request.html_url }}
+            Title: ${{ github.event.pull_request.title }}
+            Author: ${{ github.event.pull_request.user.login }}
+            Label present: ${{ steps.label_check.outputs.has_label }}
+
+            Please review and merge when ready.
+          to: ${{ secrets.NOTIFY_EMAIL_TO }}
+          from: ${{ secrets.NOTIFY_EMAIL_FROM }}
+
+      - name: Enable auto-merge for Dependabot PR
+        if: ${{ steps.label_check.outputs.has_label == 'true' }}
+        uses: peter-evans/enable-pull-request-automerge@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          merge-method: squash
+          preference: --

@@ -1,0 +1,66 @@
+name: "Fetch GitHub Audit Log"
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      org:
+        description: "GitHub organization name (required for org audit log)"
+        required: true
+        default: ""
+      since:
+        description: "ISO8601 start time for audit log (e.g., 2025-01-01T00:00:00Z)"
+        required: false
+        default: ""
+      until:
+        description: "ISO8601 end time for audit log"
+        required: false
+        default: ""
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate required secret
+        run: |
+          if [ -z "$AUDIT_LOG_TOKEN" ]; then
+            echo "ERROR: AUDIT_LOG_TOKEN must be set as a repository secret with scope 'read:audit_log' (and repo access for org audit)."
+            exit 1
+          fi
+
+      - name: Fetch audit log
+        env:
+          AUDIT_LOG_TOKEN: ${{ secrets.AUDIT_LOG_TOKEN }}
+          ORG: ${{ github.event.inputs.org }}
+          SINCE: ${{ github.event.inputs.since }}
+          UNTIL: ${{ github.event.inputs.until }}
+        run: |
+          if [ -z "$ORG" ]; then
+            echo "Org is required."
+            exit 1
+          fi
+
+          # Build query params
+          PARAMS=""
+          if [ -n "$SINCE" ]; then
+            PARAMS="$PARAMS&phrase=created:>$SINCE"
+          fi
+          if [ -n "$UNTIL" ]; then
+            PARAMS="$PARAMS&phrase=created:<$UNTIL"
+          fi
+
+          # Use gh to fetch audit log (needs 'read:audit_log' scope)
+          echo "Fetching audit log for org: $ORG"
+          gh api -H "Accept: application/vnd.github.v3+json" \
+            "/orgs/$ORG/audit-log?per_page=100$PARAMS" \
+            -H "Authorization: Bearer $AUDIT_LOG_TOKEN" \
+            > audit-log.json
+
+      - name: Upload audit log artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-log
+          path: audit-log.json

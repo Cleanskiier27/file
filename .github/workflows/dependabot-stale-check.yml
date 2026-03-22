@@ -1,0 +1,64 @@
+name: "Dependabot Stale Status Update"
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+  checks: read
+
+on:
+  schedule:
+    - cron: '0 0 * * *' # daily at midnight UTC
+
+jobs:
+  stale_check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find open Dependabot PRs
+        id: find_prs
+        run: |
+          REPO=${{ github.repository }}
+          PRS=$(gh pr list --author dependabot[bot] --state open --json number --jq '.[].number' | tr '\n' ' ')
+          echo "prs=$PRS" >> $GITHUB_OUTPUT
+
+      - name: Update stale dashboard comment for each PR
+        if: ${{ steps.find_prs.outputs.prs }}
+        run: |
+          REPO=${{ github.repository }}
+          REQUIRED_LABEL=${{ secrets.AUTO_MERGE_LABEL || 'auto-merge' }}
+          REQUIRED_CHECK=${{ secrets.REQUIRED_CHECK_NAME || 'build' }}
+          PRS="${{ steps.find_prs.outputs.prs }}"
+
+          for pr in $PRS; do
+            echo "Updating status for PR #$pr"
+
+            SHA=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/pulls/$pr --jq '.head.sha')
+            LABELS=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/issues/$pr/labels --jq '.[].name' | tr '\n' ' ')
+            HAS_LABEL=false
+            if echo "$LABELS" | grep -qw "$REQUIRED_LABEL"; then
+              HAS_LABEL=true
+            fi
+
+            CHECK_STATUS=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/commits/$SHA/check-runs --jq ".check_runs[] | select(.name==\"$REQUIRED_CHECK\") | .conclusion" | head -n1)
+            if [ -z "$CHECK_STATUS" ]; then
+              CHECK_STATUS="pending"
+            fi
+
+            AUTO_MERGE_STATUS="blocked"
+            if [ "$HAS_LABEL" = "true" ] && [ "$CHECK_STATUS" = "success" ]; then
+              AUTO_MERGE_STATUS="ready"
+            fi
+
+            body="**Dependabot Stale Status**\n\n- Required label: **$REQUIRED_LABEL**\n- Label present: **$HAS_LABEL**\n- Required check: **$REQUIRED_CHECK**\n- Check status: **$CHECK_STATUS**\n- Auto-merge status: **$AUTO_MERGE_STATUS**\n\n_This message updates daily._\n\n<!-- dependabot-stale-comment -->"
+
+            COMMENT_ID=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/issues/$pr/comments --jq '.[] | select(.body | contains("<!-- dependabot-stale-comment -->")) | .id' | head -n1)
+            if [ -n "$COMMENT_ID" ]; then
+              gh api -X PATCH /repos/$REPO/issues/comments/$COMMENT_ID -f body="$body" || true
+            else
+              gh api -X POST /repos/$REPO/issues/$pr/comments -f body="$body" || true
+            fi
+          done

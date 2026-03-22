@@ -1,0 +1,64 @@
+name: "GitHub Actions Debug Console"
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      show_env:
+        description: "Show environment variables (may include secrets if enabled)"
+        required: false
+        default: "false"
+      debug_level:
+        description: "Debug level (info, debug)"
+        required: false
+        default: "debug"
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show runner info
+        run: |
+          echo "## Runner Context"
+          echo "GITHUB_REPOSITORY=$GITHUB_REPOSITORY"
+          echo "GITHUB_WORKFLOW=$GITHUB_WORKFLOW"
+          echo "GITHUB_RUN_ID=$GITHUB_RUN_ID"
+          echo "GITHUB_RUN_NUMBER=$GITHUB_RUN_NUMBER"
+          echo "GITHUB_ACTION=$GITHUB_ACTION"
+          echo "GITHUB_JOB=$GITHUB_JOB"
+          echo "GITHUB_REF=$GITHUB_REF"
+          echo "GITHUB_SHA=$GITHUB_SHA"
+
+      - name: Show event payload
+        run: |
+          echo "## Event Payload (partial)"
+          jq . "${GITHUB_EVENT_PATH}" | head -n 80 || true
+
+      - name: Debug echo tests
+        run: |
+          echo "::debug::This is a debug-level message (visible when ACTIONS_STEP_DEBUG=true)"
+          echo "::warning::This is a warning message"
+          echo "::error::This is an error message"
+
+      - name: Optionally show environment
+        if: ${{ github.event.inputs.show_env == 'true' }}
+        run: |
+          echo "## Environment Variables (selected)"
+          env | sort
+
+      - name: Print workspace file tree
+        run: |
+          echo "## Workspace files (top 3 levels)"
+          find . -maxdepth 3 -type f | head -n 40
+
+      - name: How to enable runner debug logging
+        run: |
+          echo "To enable full step debug logging, set repository secret ACTIONS_STEP_DEBUG=true."  
+          echo "To enable runner diagnostic logs, set ACTIONS_RUNNER_DEBUG=true in repo secrets."  
+          echo "Then re-run this workflow to view expanded debugger output."  

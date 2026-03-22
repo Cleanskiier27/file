@@ -1,0 +1,195 @@
+name: "Scrape + Rebuild (main + latest)"
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: "Comma-separated refs to build (e.g., 'main,latest')"
+        default: "main,latest"
+        required: false
+      skip_install:
+        description: "Skip npm install step"
+        required: false
+        default: "false"
+      skip_build:
+        description: "Skip npm run build step"
+        required: false
+        default: "false"
+  schedule:
+    # Daily run at 03:00 UTC
+    - cron: '0 3 * * *'
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    outputs:
+      build_status: ${{ steps.set_status.outputs.status }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync external navtrack repo (subtree)
+        run: |
+          set -e
+          REMOTE_URL=https://github.com/Cleanskiier27/Navigational-Tracking-Mitigations_files.git
+          PREFIX=external/navtrack
+          BRANCH=subtree-sync/navtrack-$(date -u +"%Y%m%d%H%M%SZ")
+
+          git remote add navtrack "$REMOTE_URL" || true
+          git fetch navtrack main
+          git checkout -B "$BRANCH"
+          git subtree pull --prefix="$PREFIX" navtrack main || true
+
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add "$PREFIX"
+            git commit -m "Sync external/navtrack subtree from upstream"
+            git push --set-upstream origin "$BRANCH"
+
+            gh pr create --title "Sync subtree: navtrack" \
+              --body "Automated subtree sync of external/navtrack (upstream main)" \
+              --base main --head "$BRANCH" --label "subtree-sync" || true
+          else
+            echo "No subtree changes detected for navtrack."
+          fi
+          git checkout main
+
+      - name: Sync external dependabot repo (subtree)
+        run: |
+          set -e
+          REMOTE_URL=https://github.com/Cleanskiier27/Dependabot.git
+          PREFIX=external/dependabot
+          BRANCH=subtree-sync/dependabot-$(date -u +"%Y%m%d%H%M%SZ")
+
+          git remote add dependabot "$REMOTE_URL" || true
+          git fetch dependabot main
+          git checkout -B "$BRANCH"
+          git subtree pull --prefix="$PREFIX" dependabot main || true
+
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add "$PREFIX"
+            git commit -m "Sync external/dependabot subtree from upstream"
+            git push --set-upstream origin "$BRANCH"
+
+            gh pr create --title "Sync subtree: dependabot" \
+              --body "Automated subtree sync of external/dependabot (upstream main)" \
+              --base main --head "$BRANCH" --label "subtree-sync" || true
+          else
+            echo "No subtree changes detected for dependabot."
+          fi
+          git checkout main
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.skip_install == 'false' }}
+        run: |
+          cd "New folder/New folder"
+          npm ci
+
+      - name: Run scrape + rebuild
+        id: rebuild
+        run: |
+          mkdir -p /tmp/rebuild-logs
+          cd "New folder/New folder"
+          set -o pipefail
+          node scripts/scrape-and-rebuild.js --versions ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.versions != '' && github.event.inputs.versions || 'main,latest' }} 2>&1 | tee /tmp/rebuild-logs/rebuild.log
+
+      - name: Determine build status
+        id: set_status
+        run: |
+          set +e
+          status="failure"
+          if grep -q "All versions processed successfully" /tmp/rebuild-logs/rebuild.log; then
+            status="success"
+          fi
+          echo "status=$status" >> $GITHUB_OUTPUT
+          echo "Build status: $status"
+
+      - name: Upload build log on failure
+        if: ${{ steps.set_status.outputs.status != 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: rebuild-log
+          path: /tmp/rebuild-logs/rebuild.log
+
+      - name: Notify on failure (Slack/webhook)
+        if: ${{ steps.set_status.outputs.status != 'success' && (secrets.SLACK_WEBHOOK_URL != '' || secrets.NOTIFY_WEBHOOK_URL != '') }}
+        continue-on-error: true
+        env:
+          WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL != '' && secrets.SLACK_WEBHOOK_URL || secrets.NOTIFY_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STATUS: ${{ steps.set_status.outputs.status }}
+        run: |
+          payload=$(cat <<'EOF'
+{"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"*Scrape + Rebuild* status: *$STATUS*"}},{"type":"section","text":{"type":"mrkdwn","text":"*Repository:* $REPO\n*Run:* $RUN_URL"}}]}
+EOF
+)
+          curl -s -X POST -H "Content-Type: application/json" -d "$payload" "$WEBHOOK_URL"
+
+      - name: Fail workflow if rebuild failed
+        if: ${{ steps.set_status.outputs.status != 'success' }}
+        run: |
+          echo "Rebuild failed; failing workflow. See logs for details."
+          exit 1
+
+      - name: Cleanup build artifacts
+        if: always()
+        run: rm -rf .build
+
+  follow_up:
+    needs: rebuild
+    if: ${{ needs.rebuild.outputs.build_status == 'success' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Notify on success (Slack/webhook)
+        if: ${{ secrets.SLACK_WEBHOOK_URL != '' || secrets.NOTIFY_WEBHOOK_URL != '' }}
+        continue-on-error: true
+        env:
+          WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL != '' && secrets.SLACK_WEBHOOK_URL || secrets.NOTIFY_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STATUS: ${{ needs.rebuild.outputs.build_status }}
+        run: |
+          payload=$(cat <<'EOF'
+{"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"*Scrape + Rebuild* succeeded! ✅"}},{"type":"section","text":{"type":"mrkdwn","text":"*Repository:* $REPO\n*Run:* $RUN_URL"}}]}
+EOF
+)
+          curl -s -X POST -H "Content-Type: application/json" -d "$payload" "$WEBHOOK_URL"
+
+      - name: Optional follow-up steps
+        run: |
+          echo "Rebuild succeeded; add extra pipeline steps here (deploy, publish artifacts, etc.)."
+
+      - name: Trigger Dependabot update run (optional)
+        if: ${{ secrets.GITHUB_TOKEN != '' }}
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          echo "Triggering Dependabot update run for $REPO..."
+          response=$(curl -s -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            https://api.github.com/repos/$REPO/dependabot/updates \
+            -d '{"package-ecosystem":"npm","directory":"/","target-branch":"main"}')
+          echo "Dependabot response: $response"

@@ -1,0 +1,110 @@
+name: "Workflow Audit Report"
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+  checks: write
+  administration: read
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    branches: [main]
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Gather PR context
+        id: context
+        run: |
+          PR=${{ github.event.pull_request.number }}
+          BASE=${{ github.event.pull_request.base.ref }}
+          SHA=${{ github.event.pull_request.head.sha }}
+          echo "pr=$PR" >> $GITHUB_OUTPUT
+          echo "base=$BASE" >> $GITHUB_OUTPUT
+          echo "sha=$SHA" >> $GITHUB_OUTPUT
+
+      - name: Fetch branch protection requirements
+        id: protection
+        run: |
+          REPO=${{ github.repository }}
+          BASE=${{ steps.context.outputs.base }}
+          set +e
+          PROT=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/branches/$BASE/protection 2>/dev/null)
+          echo "protection=$PROT" >> $GITHUB_OUTPUT
+          set -e
+
+      - name: Collect required status checks
+        id: checks
+        run: |
+          PROT_JSON='${{ steps.protection.outputs.protection }}'
+          if [ -z "$PROT_JSON" ] || [ "$PROT_JSON" = "null" ]; then
+            echo "required_checks=none" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          CHECKS=$(echo "$PROT_JSON" | jq -r '.required_status_checks.contexts | join(", ")')
+          echo "required_checks=$CHECKS" >> $GITHUB_OUTPUT
+
+      - name: Collect required review settings
+        id: reviews
+        run: |
+          PROT_JSON='${{ steps.protection.outputs.protection }}'
+          if [ -z "$PROT_JSON" ] || [ "$PROT_JSON" = "null" ]; then
+            echo "required_approvals=none" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          REVIEWS=$(echo "$PROT_JSON" | jq -r '.required_pull_request_reviews.required_approving_review_count // "0"')
+          echo "required_approvals=$REVIEWS" >> $GITHUB_OUTPUT
+
+      - name: Collect current check run status
+        id: current_checks
+        run: |
+          REPO=${{ github.repository }}
+          SHA=${{ steps.context.outputs.sha }}
+          CTS=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/commits/$SHA/check-runs --jq '.check_runs[] | "- " + .name + ": " + (.conclusion // .status)' | sed 's/^/  /')
+          echo "current_checks<<EOF" >> $GITHUB_OUTPUT
+          echo "$CTS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Collect current review status
+        id: current_reviews
+        run: |
+          REPO=${{ github.repository }}
+          PR=${{ steps.context.outputs.pr }}
+          REVIEWS=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/pulls/$PR/reviews --jq '[group_by(.user.login)[] | {user: .[0].user.login, state: (.[-1].state)}] | .[] | "- " + .user + ": " + .state' | sed 's/^/  /')
+          echo "current_reviews<<EOF" >> $GITHUB_OUTPUT
+          echo "$REVIEWS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Post audit report comment (with badge)
+        run: |
+          REPO=${{ github.repository }}
+          PR=${{ steps.context.outputs.pr }}
+          BASE=${{ steps.context.outputs.base }}
+          REQUIRED_CHECKS="${{ steps.checks.outputs.required_checks }}"
+          REQUIRED_APPROVALS="${{ steps.reviews.outputs.required_approvals }}"
+          CURRENT_CHECKS="${{ steps.current_checks.outputs.current_checks }}"
+          CURRENT_REVIEWS="${{ steps.current_reviews.outputs.current_reviews }}"
+
+          BADGE="[![Workflow Audit](https://github.com/${REPO}/actions/workflows/workflow-audit-report.yml/badge.svg)](https://github.com/${REPO}/actions/workflows/workflow-audit-report.yml)"
+
+          BODY="## Workflow Audit Report ${BADGE}\n\n"
+          BODY+="**Target branch:** $BASE\n"
+          BODY+="**Required status checks:** ${REQUIRED_CHECKS:-none}\n"
+          BODY+="**Required approvals:** ${REQUIRED_APPROVALS:-none}\n\n"
+          BODY+="### Current check suite\n$CURRENT_CHECKS\n\n"
+          BODY+="### Current review status\n$CURRENT_REVIEWS\n\n"
+          BODY+="_This comment is updated automatically._\n\n<!-- workflow-audit-report -->"
+
+          COMMENT_ID=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/issues/$PR/comments --jq '.[] | select(.body | contains("<!-- workflow-audit-report -->")) | .id' | head -n1)
+          if [ -n "$COMMENT_ID" ]; then
+            gh api -X PATCH /repos/$REPO/issues/comments/$COMMENT_ID -f body="$BODY" || true
+          else
+            gh api -X POST /repos/$REPO/issues/$PR/comments -f body="$BODY" || true
+          fi

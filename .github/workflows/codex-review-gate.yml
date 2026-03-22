@@ -1,0 +1,57 @@
+name: "Codex Review Gate"
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    branches: [main]
+
+jobs:
+  codex_review:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine if this is a Codex PR
+        id: is_codex
+        run: |
+          PR=${{ github.event.pull_request.number }}
+          LABELS=$(gh api -H "Accept: application/vnd.github+json" /repos/${{ github.repository }}/issues/$PR/labels --jq '.[].name' | tr '\n' ' ')
+          echo "labels=$LABELS" >> $GITHUB_OUTPUT
+          if echo "$LABELS" | grep -qw "codex-generated"; then
+            echo "is_codex=true" >> $GITHUB_OUTPUT
+          else
+            echo "is_codex=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Skip if not a Codex-generated PR
+        if: ${{ steps.is_codex.outputs.is_codex != 'true' }}
+        run: |
+          echo "Not a Codex-generated PR; skipping codex review gate."
+
+      - name: Enforce codex review label and approval
+        if: ${{ steps.is_codex.outputs.is_codex == 'true' }}
+        run: |
+          set -e
+          PR=${{ github.event.pull_request.number }}
+          REPO=${{ github.repository }}
+
+          LABELS=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/issues/$PR/labels --jq '.[].name' | tr '\n' ' ')
+          if ! echo "$LABELS" | grep -qw "codex-review"; then
+            echo "ERROR: PR must have the 'codex-review' label to be merged."
+            exit 1
+          fi
+
+          APPROVED=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/pulls/$PR/reviews --jq '.[] | select(.state=="APPROVED") | .user.login' | head -n1)
+          if [ -z "$APPROVED" ]; then
+            echo "ERROR: PR must have at least one approved review before merging."
+            exit 1
+          fi
+
+          echo "Codex review gate passed: label present and at least one approval found."

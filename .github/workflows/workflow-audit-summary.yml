@@ -1,0 +1,91 @@
+name: "Workflow Audit Summary"
+
+permissions:
+  contents: read
+  issues: write
+  checks: read
+
+on:
+  schedule:
+    - cron: '0 6 * * *' # daily at 06:00 UTC
+  workflow_dispatch:
+
+jobs:
+  summary:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Gather open PRs
+        id: prs
+        run: |
+          REPO=${{ github.repository }}
+          PRS=$(gh pr list --state open --json number,title,headRefName,baseRefName --jq '.[] | "\(.number)\t\(.title)\t\(.headRefName)\t\(.baseRefName)"' | sort)
+          echo "prs<<EOF" >> $GITHUB_OUTPUT
+          echo "$PRS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Generate summary report
+        id: report
+        run: |
+          REPO=${{ github.repository }}
+          PRS="${{ steps.prs.outputs.prs }}"
+          SUMMARY="# Workflow Audit Summary\n\n"
+          SUMMARY+="*Generated on:* $(date -u) UTC\n\n"
+
+          TOTAL=$(echo "$PRS" | grep -c '^' || true)
+          SUMMARY+="**Open PRs:** $TOTAL\n\n"
+
+          SUMMARY+="## Open PRs (latest 50)\n"
+          SUMMARY+="| # | Title | Base | Status | Reviews | Codex Review |\n"
+          SUMMARY+="|---|-------|------|--------|---------|--------------|\n"
+
+          echo "$PRS" | head -n 50 | while IFS=$'\t' read -r num title head base; do
+            CHECKS=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/commits/$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/pulls/$num --jq '.head.sha')/check-runs --jq '.check_runs[] | "- " + .name + ": " + (.conclusion // .status)' | paste -sd "; ")
+            REVIEWS=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/pulls/$num/reviews --jq '[group_by(.user.login)[] | {user: .[0].user.login, state: (.[-1].state)}] | map("\(.user): \(.state)") | join(", ")')
+            LABELS=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/issues/$num/labels --jq '.[].name' | tr '\n' ',' | sed 's/,$//')
+            CODEX="no"
+            if echo "$LABELS" | grep -qw "codex-generated"; then
+              CODEX="yes"
+            fi
+            SUMMARY+="| $num | $title | $base | $(echo $CHECKS) | $(echo $REVIEWS) | $CODEX |\n"
+          done
+
+          echo "summary<<EOF" >> $GITHUB_OUTPUT
+          echo "$SUMMARY" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Post daily summary to issue
+        run: |
+          REPO=${{ github.repository }}
+          SUMMARY="${{ steps.report.outputs.summary }}"
+          ISSUE_TITLE="Workflow Audit Summary"
+
+          # Find or create a summary issue
+          ISSUE_NUMBER=$(gh issue list --search "$ISSUE_TITLE" --state open --limit 1 --json number --jq '.[0].number')
+          if [ -z "$ISSUE_NUMBER" ]; then
+            ISSUE_NUMBER=$(gh issue create --title "$ISSUE_TITLE" --body "Daily workflow audit summary." --label "audit" --json number --jq '.number')
+          fi
+
+          # Post comment
+          gh issue comment "$ISSUE_NUMBER" --body "$SUMMARY"
+
+      - name: Send summary to webhook (optional)
+        if: ${{ secrets.SLACK_WEBHOOK_URL != '' || secrets.NOTIFY_WEBHOOK_URL != '' || secrets.TEAMS_WEBHOOK_URL != '' || secrets.DISCORD_WEBHOOK_URL != '' }}
+        run: |
+          SUMMARY="${{ steps.report.outputs.summary }}"
+          # Trim for webhook payload (avoid huge messages)
+          BODY="$(echo "$SUMMARY" | head -n 200)\n\n_(truncated)_"
+
+          payload=$(cat <<'EOF'
+{"text":"$BODY"}
+EOF
+)
+
+          for url in "$SLACK_WEBHOOK_URL" "$TEAMS_WEBHOOK_URL" "$DISCORD_WEBHOOK_URL" "$NOTIFY_WEBHOOK_URL"; do
+            if [ -n "$url" ]; then
+              curl -s -X POST -H "Content-Type: application/json" -d "$payload" "$url" || true
+            fi
+          done

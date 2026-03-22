@@ -1,0 +1,166 @@
+name: "Dependabot Auto-Merge Gate"
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+
+on:
+  check_suite:
+    types: [completed]
+
+jobs:
+  gate_auto_merge:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Determine context and Dependabot PRs
+        id: deps
+        run: |
+          COMMIT=${{ github.event.check_suite.head_sha }}
+          REPO=${{ github.repository }}
+          REQUIRED_CHECK=${{ secrets.REQUIRED_CHECK_NAME || 'build' }}
+          REQUIRED_LABEL=${{ secrets.AUTO_MERGE_LABEL || 'auto-merge' }}
+
+          echo "Commit: $COMMIT"
+          echo "Required check: $REQUIRED_CHECK"
+          echo "Required label: $REQUIRED_LABEL"
+
+          # Verify required check run conclusion
+          CHECK_CONCLUSION=$(gh api -H "Accept: application/vnd.github+json" \
+            /repos/$REPO/commits/$COMMIT/check-runs --jq ".check_runs[] | select(.name==\"$REQUIRED_CHECK\") | .conclusion" | head -n1)
+
+          echo "Required check conclusion: $CHECK_CONCLUSION"
+          echo "check_status=$CHECK_CONCLUSION" >> $GITHUB_OUTPUT
+
+          # Find Dependabot PRs for this commit
+          PRS=$(gh api -H "Accept: application/vnd.github.groot-preview+json" \
+            /repos/$REPO/commits/$COMMIT/pulls --jq '.[] | select(.user.login=="dependabot[bot]") | .number')
+
+          if [ -z "$PRS" ]; then
+            echo "no-prs=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          echo "prs=$PRS" >> $GITHUB_OUTPUT
+          echo "required_label=$REQUIRED_LABEL" >> $GITHUB_OUTPUT
+
+      - name: Process Dependabot PRs and enforce auto-merge policy
+        if: ${{ steps.deps.outputs.prs }}
+        run: |
+          REPO=${{ github.repository }}
+          PRS="${{ steps.deps.outputs.prs }}"
+          REQUIRED_LABEL="${{ steps.deps.outputs.required_label }}"
+          CHECK_STATUS="${{ steps.deps.outputs.check_status }}"
+
+          notify() {
+            kind=$1
+            pr=$2
+            message=$3
+            body="*Dependabot auto-merge gate*\n*Repo:* $REPO\n*PR:* $pr\n*Status:* $kind\n$message"
+
+            # Send to configured channels
+            for url in "$SLACK_URL" "$TEAMS_URL" "$DISCORD_URL" "$WEBHOOK_URL"; do
+              if [ -n "$url" ]; then
+                payload=$(cat <<'EOF'
+{"text":"$body"}
+EOF
+)
+                curl -s -X POST -H "Content-Type: application/json" -d "$payload" "$url" || true
+              fi
+            done
+
+            # Comment on the PR
+            gh api -X POST /repos/$REPO/issues/$pr/comments -f body="$body" || true
+          }
+
+          for pr in $PRS; do
+            labels=$(gh api -H "Accept: application/vnd.github+json" /repos/$REPO/issues/$pr/labels --jq '.[].name' | tr '\n' ' ')
+            has_label=false
+            for label in $labels; do
+              if [ "$label" = "$REQUIRED_LABEL" ]; then
+                has_label=true
+              fi
+            done
+
+            if [ "$CHECK_STATUS" != "success" ]; then
+              notify "check_failed" $pr "Required check '$REQUIRED_CHECK' is '$CHECK_STATUS'. Auto-merge is blocked until it passes."
+              continue
+            fi
+
+            if [ "$has_label" != "true" ]; then
+              notify "label_missing" $pr "PR is missing required label '$REQUIRED_LABEL'. Add it to enable auto-merge."
+              continue
+            fi
+
+            # Verify at least one approval exists (reviews)
+            APPROVED=$(gh api -H "Accept: application/vnd.github+json" \
+              /repos/$REPO/pulls/$pr/reviews --jq '.[] | select(.state=="APPROVED") | .user.login' | head -n1)
+            if [ -z "$APPROVED" ]; then
+              notify "no_approval" $pr "PR has no approved reviews yet (required for auto-merge)."
+              continue
+            fi
+
+            # Auto-merge condition satisfied
+            echo "Enabling auto-merge for PR #$pr"
+            gh api -X PUT /repos/$REPO/pulls/$pr/auto-merge \
+              -f merge_method=squash \
+              -f commit_title="dependabot auto-merge" || true
+
+            notify "auto_merged" $pr "Auto-merge enabled (required check passed, label present, and approval found)."
+          done
+
+      - name: Gate summary notification
+        if: ${{ secrets.SLACK_WEBHOOK_URL != '' || secrets.TEAMS_WEBHOOK_URL != '' || secrets.DISCORD_WEBHOOK_URL != '' || secrets.GENERIC_WEBHOOK_URL != '' }}
+        env:
+          SLACK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          TEAMS_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          DISCORD_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          PRS: ${{ steps.deps.outputs.prs || 'none' }}
+          CHECK: ${{ steps.deps.outputs.check_status }}
+          LABEL: ${{ steps.deps.outputs.required_label }}
+        run: |
+          body="*Dependabot auto-merge gate summary*\n*Repo:* $REPO\n*Dependabot PRs:* $PRS\n*Required check:* $CHECK\n*Required label:* $LABEL"
+
+          send() {
+            url=$1
+            payload=$2
+            if [ -n "$url" ]; then
+              curl -s -X POST -H "Content-Type: application/json" -d "$payload" "$url" || true
+            fi
+          }
+
+          if [ -n "$SLACK_URL" ]; then
+            payload=$(cat <<'EOF'
+{"blocks":[{"type":"section","text":{"type":"mrkdwn","text":"$body"}}]}
+EOF
+)
+            send "$SLACK_URL" "$payload"
+          fi
+
+          if [ -n "$TEAMS_URL" ]; then
+            payload=$(cat <<'EOF'
+{"text":"$body"}
+EOF
+)
+            send "$TEAMS_URL" "$payload"
+          fi
+
+          if [ -n "$DISCORD_URL" ]; then
+            payload=$(cat <<'EOF'
+{"content":"$body"}
+EOF
+)
+            send "$DISCORD_URL" "$payload"
+          fi
+
+          if [ -n "$WEBHOOK_URL" ]; then
+            payload=$(cat <<'EOF'
+{"text":"$body"}
+EOF
+)
+            send "$WEBHOOK_URL" "$payload"
+          fi
